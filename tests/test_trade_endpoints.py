@@ -6,7 +6,7 @@ from fastapi import HTTPException
 from sqlmodel import Session, SQLModel, create_engine, select
 
 import app.main as main
-from app.models import Holding, Trade
+from app.models import Holding, PriceSnapshot, Trade
 
 
 class TradeEndpointTests(unittest.TestCase):
@@ -63,6 +63,27 @@ class TradeEndpointTests(unittest.TestCase):
                     ),
                     session=session,
                 )
+
+    def test_post_trade_defaults_date_and_resolves_price_from_snapshot(self) -> None:
+        with (
+            Session(self.engine) as session,
+            patch.object(main, "today", return_value=date(2026, 2, 17)),
+            patch.object(main, "rebuild_timeseries_from"),
+        ):
+            session.add(PriceSnapshot(symbol="AAPL", asof=date(2026, 2, 16), price=123.45))
+            session.commit()
+
+            payload = main.TradeCreate(
+                symbol="AAPL",
+                side="BUY",
+                quantity=2.0,
+                currency="USD",
+                fees=0.0,
+            )
+            saved = main.create_trade(payload, session=session)
+
+        self.assertEqual(saved["trade"]["trade_date"], "2026-02-17")
+        self.assertEqual(saved["trade"]["price"], 123.45)
 
 
 if __name__ == "__main__":

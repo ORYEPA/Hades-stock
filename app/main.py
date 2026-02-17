@@ -14,6 +14,7 @@ from .models import (
     PriceSnapshot,
     SymbolTimeSeries,
     Trade,
+    TradeCreate,
 )
 from .prices import (
     fetch_dividend_calendar,
@@ -112,6 +113,33 @@ def _sync_holding_from_trade_ledger(session: Session, symbol: str, currency: str
             avg_cost=float(avg_cost),
             invested_amount=float(invested_amount),
         )
+    )
+
+
+def _resolve_trade_date(requested_date: date | None) -> date:
+    return requested_date or today()
+
+
+def _resolve_trade_price_from_snapshots(
+    session: Session,
+    symbol: str,
+    trade_date: date,
+    provided_price: float | None,
+) -> float:
+    if provided_price is not None:
+        return float(provided_price)
+
+    snapshot = session.exec(
+        select(PriceSnapshot)
+        .where(PriceSnapshot.symbol == symbol, PriceSnapshot.asof <= trade_date)
+        .order_by(PriceSnapshot.asof.desc())
+    ).first()
+    if snapshot:
+        return float(snapshot.price)
+
+    raise HTTPException(
+        status_code=400,
+        detail=f"price unavailable for {symbol} on or before {trade_date}",
     )
 
 
@@ -305,7 +333,7 @@ def list_holdings(session: Session = Depends(get_session)):
 
 
 @app.post("/trades")
-def create_trade(trade: Trade, session: Session = Depends(get_session)):
+def create_trade(trade: TradeCreate, session: Session = Depends(get_session)):
     symbol = (trade.symbol or "").strip().upper()
     side = (trade.side or "").strip().upper()
     currency = (trade.currency or "USD").strip().upper()
@@ -318,17 +346,20 @@ def create_trade(trade: Trade, session: Session = Depends(get_session)):
         raise HTTPException(status_code=400, detail="currency must be USD or MXN")
     if trade.quantity <= 0:
         raise HTTPException(status_code=400, detail="quantity must be > 0")
-    if trade.price < 0:
-        raise HTTPException(status_code=400, detail="price must be >= 0")
     if trade.fees < 0:
         raise HTTPException(status_code=400, detail="fees must be >= 0")
+
+    trade_date = _resolve_trade_date(trade.trade_date)
+    price = _resolve_trade_price_from_snapshots(session, symbol, trade_date, trade.price)
+    if price < 0:
+        raise HTTPException(status_code=400, detail="price must be >= 0")
 
     staged_trade = Trade(
         symbol=symbol,
         side=side,
-        trade_date=trade.trade_date,
+        trade_date=trade_date,
         quantity=float(trade.quantity),
-        price=float(trade.price),
+        price=float(price),
         currency=currency,
         fees=float(trade.fees or 0.0),
         notes=trade.notes,

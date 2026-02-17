@@ -51,6 +51,17 @@ class Trade(SQLModel, table=True):
     created_at: datetime = Field(default_factory=datetime.utcnow)
 
 
+class TradeCreate(SQLModel):
+    symbol: str
+    side: str
+    trade_date: Optional[date] = None
+    quantity: float
+    price: Optional[float] = None
+    currency: str = Field(default="USD")
+    fees: float = Field(default=0.0)
+    notes: Optional[str] = None
+
+
 class SymbolTimeSeries(SQLModel, table=True):
     __table_args__ = (
         UniqueConstraint("symbol", "asof", name="uq_symbol_timeseries_symbol_asof"),
