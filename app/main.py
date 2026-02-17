@@ -125,7 +125,7 @@ def _resolve_trade_price_from_snapshots(
     symbol: str,
     trade_date: date,
     provided_price: float | None,
-) -> float:
+) -> float | None:
     if provided_price is not None:
         return float(provided_price)
 
@@ -136,6 +136,43 @@ def _resolve_trade_price_from_snapshots(
     ).first()
     if snapshot:
         return float(snapshot.price)
+    return None
+
+
+def _price_from_history(points: list[dict], trade_date: date) -> float | None:
+    latest: tuple[date, float] | None = None
+    for point in points:
+        asof_raw = point.get("asof")
+        price_raw = point.get("price")
+        if not asof_raw or price_raw is None:
+            continue
+        try:
+            asof = date.fromisoformat(str(asof_raw))
+            price = float(price_raw)
+        except (TypeError, ValueError):
+            continue
+        if asof <= trade_date and (latest is None or asof > latest[0]):
+            latest = (asof, price)
+    return latest[1] if latest else None
+
+
+def _resolve_trade_price(
+    session: Session,
+    symbol: str,
+    trade_date: date,
+    provided_price: float | None,
+) -> float:
+    snapshot_price = _resolve_trade_price_from_snapshots(
+        session, symbol, trade_date, provided_price
+    )
+    if provided_price is not None or snapshot_price is not None:
+        return float(snapshot_price)
+
+    lookback_days = max(30, (today() - trade_date).days + 10)
+    points = fetch_market_history(symbol, lookback_days)
+    history_price = _price_from_history(points, trade_date)
+    if history_price is not None:
+        return float(history_price)
 
     raise HTTPException(
         status_code=400,
@@ -350,7 +387,7 @@ def create_trade(trade: TradeCreate, session: Session = Depends(get_session)):
         raise HTTPException(status_code=400, detail="fees must be >= 0")
 
     trade_date = _resolve_trade_date(trade.trade_date)
-    price = _resolve_trade_price_from_snapshots(session, symbol, trade_date, trade.price)
+    price = _resolve_trade_price(session, symbol, trade_date, trade.price)
     if price < 0:
         raise HTTPException(status_code=400, detail="price must be >= 0")
 

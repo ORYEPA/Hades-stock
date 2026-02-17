@@ -85,6 +85,53 @@ class TradeEndpointTests(unittest.TestCase):
         self.assertEqual(saved["trade"]["trade_date"], "2026-02-17")
         self.assertEqual(saved["trade"]["price"], 123.45)
 
+    def test_post_trade_uses_market_history_when_snapshot_missing(self) -> None:
+        with (
+            Session(self.engine) as session,
+            patch.object(main, "rebuild_timeseries_from"),
+            patch.object(
+                main,
+                "fetch_market_history",
+                return_value=[
+                    {"asof": "2026-02-10", "price": 95.0},
+                    {"asof": "2026-02-14", "price": 99.0},
+                    {"asof": "2026-02-18", "price": 140.0},
+                ],
+            ),
+        ):
+            saved = main.create_trade(
+                main.TradeCreate(
+                    symbol="AAPL",
+                    side="BUY",
+                    quantity=1.0,
+                    trade_date=date(2026, 2, 16),
+                    currency="USD",
+                ),
+                session=session,
+            )
+
+        self.assertEqual(saved["trade"]["price"], 99.0)
+
+    def test_post_trade_returns_400_when_no_price_available(self) -> None:
+        with Session(self.engine) as session, patch.object(
+            main, "fetch_market_history", return_value=[]
+        ) as mocked_history:
+            with self.assertRaises(HTTPException) as ctx:
+                main.create_trade(
+                    main.TradeCreate(
+                        symbol="AAPL",
+                        side="BUY",
+                        quantity=1.0,
+                        trade_date=date(2026, 2, 16),
+                        currency="USD",
+                    ),
+                    session=session,
+                )
+
+        self.assertEqual(ctx.exception.status_code, 400)
+        self.assertIn("price unavailable", str(ctx.exception.detail))
+        mocked_history.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()
