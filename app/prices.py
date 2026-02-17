@@ -1,11 +1,11 @@
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
 from .settings import settings
 
-BASE_URL = "https://finnhub.io/api/v1"
+BASE_URL = "https://financialmodelingprep.com/stable"
 
 
 def _as_float(value) -> float | None:
@@ -29,52 +29,79 @@ def _safe_error_text(exc: Exception) -> str:
     return str(exc)
 
 
+def _require_fmp_key() -> str:
+    if not settings.fmp_api_key:
+        raise RuntimeError("Missing FMP_API_KEY environment variable")
+    return settings.fmp_api_key
+
+
+def _fmp_get(path: str, params: dict | None = None):
+    url = f"{BASE_URL}{path}"
+    request_params = dict(params or {})
+    request_params["apikey"] = _require_fmp_key()
+    try:
+        response = httpx.get(url, params=request_params, timeout=20)
+        response.raise_for_status()
+        return response.json()
+    except httpx.HTTPStatusError as exc:
+        raise RuntimeError(_safe_error_text(exc)) from exc
+    except httpx.HTTPError as exc:
+        raise RuntimeError(_safe_error_text(exc)) from exc
+    except ValueError as exc:
+        raise RuntimeError(f"Unexpected non-JSON response from FMP for {path}") from exc
+
+
+def _iter_rows(payload) -> list[dict]:
+    if isinstance(payload, list):
+        return [item for item in payload if isinstance(item, dict)]
+    if isinstance(payload, dict):
+        for key in ("historical", "results", "data", "news", "dividends", "profile"):
+            candidate = payload.get(key)
+            if isinstance(candidate, list):
+                return [item for item in candidate if isinstance(item, dict)]
+    return []
+
+
+def _first_row(payload) -> dict:
+    rows = _iter_rows(payload)
+    if rows:
+        return rows[0]
+    if isinstance(payload, dict):
+        return payload
+    return {}
+
+
 def fetch_price_usd(symbol: str) -> float:
-    if not settings.finnhub_api_key:
-        raise RuntimeError("Missing FINNHUB_API_KEY environment variable")
-
-    url = f"{BASE_URL}/quote"
-    params = {"symbol": symbol, "token": settings.finnhub_api_key}
-    response = httpx.get(url, params=params, timeout=20)
-    response.raise_for_status()
-    data = response.json()
-
-    price = data.get("c")
+    data = _fmp_get("/quote", {"symbol": symbol})
+    quote = _first_row(data)
+    price = _as_float(quote.get("price"))
     if price is None:
-        raise RuntimeError(f"Unexpected Finnhub response for {symbol}: {data}")
-
-    return float(price)
+        price = _as_float(quote.get("close"))
+    if price is None:
+        price = _as_float(quote.get("c"))
+    if price is None:
+        raise RuntimeError(f"Unexpected FMP quote response for {symbol}: {data}")
+    return price
 
 
 def fetch_market_history(symbol: str, days: int) -> list[dict]:
-    if not settings.finnhub_api_key:
-        raise RuntimeError("Missing FINNHUB_API_KEY environment variable")
-
-    end_dt = datetime.now(timezone.utc)
+    end_dt = datetime.utcnow().date()
     start_dt = end_dt - timedelta(days=days)
 
-    url = f"{BASE_URL}/stock/candle"
-    params = {
-        "symbol": symbol,
-        "resolution": "D",
-        "from": int(start_dt.timestamp()),
-        "to": int(end_dt.timestamp()),
-        "token": settings.finnhub_api_key,
-    }
-    response = httpx.get(url, params=params, timeout=20)
-    response.raise_for_status()
-    data = response.json()
+    data = _fmp_get(
+        "/historical-price-eod/full",
+        {"symbol": symbol, "from": start_dt.isoformat(), "to": end_dt.isoformat()},
+    )
+    rows = _iter_rows(data)
 
-    if data.get("s") != "ok":
-        raise RuntimeError(f"Unexpected Finnhub response for {symbol}: {data}")
-
-    times = data.get("t", [])
-    closes = data.get("c", [])
     points = []
-    for ts, close in zip(times, closes):
-        asof = datetime.fromtimestamp(ts, tz=timezone.utc).date().isoformat()
-        points.append({"asof": asof, "price": float(close)})
+    for item in rows:
+        asof = item.get("date")
+        close = _as_float(item.get("close"))
+        if asof and close is not None:
+            points.append({"asof": str(asof), "price": close})
 
+    points.sort(key=lambda item: item["asof"])
     return points
 
 
@@ -84,37 +111,21 @@ def fetch_usd_mxn_rate() -> float:
 
     errors: list[str] = []
 
-    if settings.finnhub_api_key:
-        rates_url = f"{BASE_URL}/forex/rates"
-        rates_params = {"base": "USD", "token": settings.finnhub_api_key}
+    if settings.fmp_api_key:
         try:
-            rates_response = httpx.get(rates_url, params=rates_params, timeout=20)
-            rates_response.raise_for_status()
-            rates_data = rates_response.json()
-
-            quote = rates_data.get("quote", {})
-            mxn_rate = _as_float(quote.get("MXN"))
+            quote = _first_row(_fmp_get("/quote", {"symbol": "USDMXN"}))
+            mxn_rate = _as_float(quote.get("price"))
+            if mxn_rate is None:
+                mxn_rate = _as_float(quote.get("close"))
+            if mxn_rate is None:
+                mxn_rate = _as_float(quote.get("c"))
             if mxn_rate is not None and mxn_rate > 0:
                 return mxn_rate
-            errors.append("Finnhub forex/rates returned no MXN quote.")
+            errors.append("FMP quote USDMXN returned no valid price.")
         except Exception as exc:
-            errors.append(f"Finnhub forex/rates failed: {_safe_error_text(exc)}")
-
-        quote_url = f"{BASE_URL}/quote"
-        for symbol in ("OANDA:USDMXN", "FX_IDC:USDMXN"):
-            quote_params = {"symbol": symbol, "token": settings.finnhub_api_key}
-            try:
-                quote_response = httpx.get(quote_url, params=quote_params, timeout=20)
-                quote_response.raise_for_status()
-                quote_data = quote_response.json()
-                last_price = _as_float(quote_data.get("c"))
-                if last_price is not None and last_price > 0:
-                    return last_price
-                errors.append(f"Finnhub quote {symbol} returned no valid price.")
-            except Exception as exc:
-                errors.append(f"Finnhub quote {symbol} failed: {_safe_error_text(exc)}")
+            errors.append(f"FMP quote USDMXN failed: {exc}")
     else:
-        errors.append("Missing FINNHUB_API_KEY environment variable.")
+        errors.append("Missing FMP_API_KEY environment variable.")
 
     # Final fallback path: public FX provider without API key.
     try:
@@ -136,21 +147,14 @@ def fetch_usd_mxn_rate() -> float:
 
 
 def search_symbols(query: str) -> list[dict]:
-    if not settings.finnhub_api_key:
-        raise RuntimeError("Missing FINNHUB_API_KEY environment variable")
+    data = _fmp_get("/search-symbol", {"query": query, "limit": 12})
+    results = _iter_rows(data)
 
-    url = f"{BASE_URL}/search"
-    params = {"q": query, "token": settings.finnhub_api_key}
-    response = httpx.get(url, params=params, timeout=20)
-    response.raise_for_status()
-    data = response.json()
-
-    results = data.get("result", [])
     return [
         {
             "symbol": item.get("symbol", ""),
-            "description": item.get("description", ""),
-            "type": item.get("type", ""),
+            "description": item.get("name", ""),
+            "type": item.get("exchange", "") or item.get("exchangeShortName", ""),
         }
         for item in results
         if item.get("symbol")
@@ -158,55 +162,46 @@ def search_symbols(query: str) -> list[dict]:
 
 
 def fetch_company_profile(symbol: str) -> dict:
-    if not settings.finnhub_api_key:
-        raise RuntimeError("Missing FINNHUB_API_KEY environment variable")
-
-    url = f"{BASE_URL}/stock/profile2"
-    params = {"symbol": symbol, "token": settings.finnhub_api_key}
-    response = httpx.get(url, params=params, timeout=20)
-    response.raise_for_status()
-    data = response.json()
+    data = _fmp_get("/profile", {"symbol": symbol})
+    profile = _first_row(data)
 
     return {
         "symbol": symbol,
-        "name": data.get("name"),
-        "exchange": data.get("exchange"),
-        "industry": data.get("finnhubIndustry"),
-        "market_cap": data.get("marketCapitalization"),
-        "share_outstanding": data.get("shareOutstanding"),
-        "ipo": data.get("ipo"),
-        "weburl": data.get("weburl"),
-        "logo": data.get("logo"),
+        "name": profile.get("companyName") or profile.get("name"),
+        "exchange": profile.get("exchangeShortName") or profile.get("exchange"),
+        "industry": profile.get("industry"),
+        "market_cap": profile.get("mktCap") or profile.get("marketCap"),
+        "share_outstanding": profile.get("sharesOutstanding") or profile.get("shareOutstanding"),
+        "ipo": profile.get("ipoDate") or profile.get("ipo"),
+        "weburl": profile.get("website") or profile.get("weburl"),
+        "logo": profile.get("image") or profile.get("logo"),
     }
 
 
 def fetch_company_news(symbol: str, days: int) -> list[dict]:
-    if not settings.finnhub_api_key:
-        raise RuntimeError("Missing FINNHUB_API_KEY environment variable")
-
-    end_dt = datetime.now(timezone.utc).date()
+    end_dt = datetime.utcnow().date()
     start_dt = end_dt - timedelta(days=days)
 
-    url = f"{BASE_URL}/company-news"
-    params = {
-        "symbol": symbol,
-        "from": start_dt.isoformat(),
-        "to": end_dt.isoformat(),
-        "token": settings.finnhub_api_key,
-    }
-    response = httpx.get(url, params=params, timeout=20)
-    response.raise_for_status()
-    data = response.json()
+    data = _fmp_get(
+        "/news/stock",
+        {
+            "symbols": symbol,
+            "from": start_dt.isoformat(),
+            "to": end_dt.isoformat(),
+            "limit": 30,
+        },
+    )
+    rows = _iter_rows(data)
 
     news = []
-    for item in data:
+    for item in rows:
         news.append(
             {
-                "headline": item.get("headline"),
-                "source": item.get("source"),
+                "headline": item.get("title") or item.get("headline"),
+                "source": item.get("site") or item.get("source"),
                 "url": item.get("url"),
-                "datetime": item.get("datetime"),
-                "summary": item.get("summary"),
+                "datetime": item.get("publishedDate") or item.get("date") or item.get("datetime"),
+                "summary": item.get("text") or item.get("summary"),
             }
         )
 
@@ -214,36 +209,26 @@ def fetch_company_news(symbol: str, days: int) -> list[dict]:
 
 
 def fetch_dividend_calendar(symbol: str, start: date, end: date) -> list[dict]:
-    if not settings.finnhub_api_key:
-        raise RuntimeError("Missing FINNHUB_API_KEY environment variable")
-
-    url = f"{BASE_URL}/stock/dividend"
-    params = {
-        "symbol": symbol,
-        "from": start.isoformat(),
-        "to": end.isoformat(),
-        "token": settings.finnhub_api_key,
-    }
-    response = httpx.get(url, params=params, timeout=20)
-    response.raise_for_status()
-    data = response.json()
-
-    if not isinstance(data, list):
-        raise RuntimeError(f"Unexpected dividend response for {symbol}: {data}")
+    data = _fmp_get(
+        "/dividends",
+        {"symbol": symbol, "from": start.isoformat(), "to": end.isoformat()},
+    )
+    rows = _iter_rows(data)
 
     dividends = []
-    for item in data:
-        if not isinstance(item, dict):
-            continue
-        cash_amount = _as_float(item.get("cashAmount"))
+    for item in rows:
+        cash_amount = _as_float(item.get("dividend"))
+        if cash_amount is None:
+            cash_amount = _as_float(item.get("adjDividend"))
         if cash_amount is None:
             cash_amount = _as_float(item.get("amount"))
+        event_date = item.get("date") or item.get("exDate")
         dividends.append(
             {
                 "symbol": symbol,
-                "date": item.get("date"),
+                "date": event_date,
                 "declaration_date": item.get("declarationDate"),
-                "ex_date": item.get("exDate"),
+                "ex_date": item.get("exDate") or event_date,
                 "record_date": item.get("recordDate"),
                 "payment_date": item.get("paymentDate"),
                 "frequency": item.get("frequency"),

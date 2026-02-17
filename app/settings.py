@@ -17,7 +17,7 @@ def _float_env(var_name: str, default: float = 0.0) -> float:
 
 
 class Settings(BaseModel):
-    finnhub_api_key: str = os.getenv("FINNHUB_API_KEY", "")
+    fmp_api_key: str = os.getenv("FMP_API_KEY", "")
     usd_mxn_fallback_rate: float = _float_env("USD_MXN_FALLBACK_RATE", 0.0)
 
 

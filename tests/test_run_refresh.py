@@ -52,6 +52,16 @@ class RunRefreshTests(unittest.TestCase):
             self.assertEqual(value_snapshots[0].symbol, "OK")
             self.assertEqual(value_snapshots[0].market_value, 123.45)
 
+    def test_run_refresh_rebuilds_timeseries_for_today(self) -> None:
+        asof = date(2026, 2, 16)
+        with patch.object(main, "today", return_value=asof), patch.object(
+            main, "fetch_price_usd", return_value=123.45
+        ), patch.object(main, "rebuild_timeseries_from") as mocked_rebuild:
+            with Session(self.engine) as session:
+                main.run_refresh(session)
+
+        mocked_rebuild.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

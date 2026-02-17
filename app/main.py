@@ -1,4 +1,4 @@
-from datetime import timedelta
+from datetime import date, timedelta
 
 from apscheduler.schedulers.background import BackgroundScheduler
 from fastapi import Depends, FastAPI, HTTPException, Query
@@ -6,7 +6,15 @@ from sqlmodel import Session, select
 
 from .calc import daily_pl, position_value
 from .db import engine, get_session, init_db
-from .models import Holding, InvestmentValueSnapshot, PriceSnapshot
+from .fifo import apply_trade, summarize_open_position
+from .models import (
+    Holding,
+    InvestmentValueSnapshot,
+    PortfolioTimeSeries,
+    PriceSnapshot,
+    SymbolTimeSeries,
+    Trade,
+)
 from .prices import (
     fetch_dividend_calendar,
     fetch_company_news,
@@ -17,6 +25,7 @@ from .prices import (
     search_symbols,
     today,
 )
+from .timeseries import classify_pnl, rebuild_timeseries_from
 
 app = FastAPI(title="Stocks Follow (MVP)")
 scheduler = BackgroundScheduler()
@@ -29,6 +38,120 @@ def _resolve_titles_and_invested_amount(holding: Holding) -> tuple[float, float]
     if invested_amount <= 0:
         invested_amount = titles * float(holding.avg_cost or 0.0)
     return titles, invested_amount
+
+
+def _trade_unit_cost(trade: Trade) -> float:
+    quantity = float(trade.quantity or 0.0)
+    if trade.side.upper() == "BUY" and quantity > 0:
+        return float(trade.price) + (float(trade.fees or 0.0) / quantity)
+    return float(trade.price)
+
+
+def _open_position_from_trades(trades: list[Trade]) -> tuple[float, float]:
+    lots = []
+    for trade in sorted(trades, key=lambda item: (item.trade_date, item.id or 0)):
+        lots = apply_trade(
+            lots,
+            side=trade.side,
+            quantity=float(trade.quantity),
+            unit_cost=_trade_unit_cost(trade),
+        )
+    return summarize_open_position(lots)
+
+
+def _validate_trade_ledger(existing: list[Trade], candidate: Trade) -> None:
+    lots = []
+    synthetic_index = (max((item.id or 0) for item in existing) + 1) if existing else 1
+
+    staged = [*existing, candidate]
+    staged.sort(
+        key=lambda item: (
+            item.trade_date,
+            item.id if item.id is not None else synthetic_index,
+        )
+    )
+
+    for trade in staged:
+        lots = apply_trade(
+            lots,
+            side=trade.side,
+            quantity=float(trade.quantity),
+            unit_cost=_trade_unit_cost(trade),
+        )
+
+
+def _sync_holding_from_trade_ledger(session: Session, symbol: str, currency: str) -> None:
+    trades = session.exec(
+        select(Trade)
+        .where(Trade.symbol == symbol)
+        .order_by(Trade.trade_date, Trade.id)
+    ).all()
+
+    shares, invested_amount = _open_position_from_trades(trades)
+    existing_holding = session.exec(select(Holding).where(Holding.symbol == symbol)).first()
+
+    if shares <= 0:
+        if existing_holding:
+            session.delete(existing_holding)
+        return
+
+    avg_cost = invested_amount / shares if shares > 0 else 0.0
+    if existing_holding:
+        existing_holding.shares = float(shares)
+        existing_holding.avg_cost = float(avg_cost)
+        existing_holding.invested_amount = float(invested_amount)
+        existing_holding.currency = currency
+        session.add(existing_holding)
+        return
+
+    session.add(
+        Holding(
+            symbol=symbol,
+            currency=currency,
+            shares=float(shares),
+            avg_cost=float(avg_cost),
+            invested_amount=float(invested_amount),
+        )
+    )
+
+
+def _resolution_bucket(asof: date, resolution: str) -> date:
+    if resolution == "day":
+        return asof
+    if resolution == "month":
+        return date(asof.year, asof.month, 1)
+    if resolution == "year":
+        return date(asof.year, 1, 1)
+    raise HTTPException(status_code=400, detail="resolution must be day|month|year")
+
+
+def _aggregate_portfolio_rows(rows: list[PortfolioTimeSeries], resolution: str) -> list[dict]:
+    buckets: dict[date, dict] = {}
+    for row in sorted(rows, key=lambda item: item.asof):
+        bucket = _resolution_bucket(row.asof, resolution)
+        buckets[bucket] = {
+            "asof": str(bucket),
+            "market_value": float(row.market_value),
+            "invested_cost_fifo": float(row.invested_cost_fifo),
+            "gain_loss": float(row.gain_loss),
+            "pnl_state": classify_pnl(float(row.gain_loss)),
+        }
+    return [buckets[key] for key in sorted(buckets.keys())]
+
+
+def _aggregate_symbol_rows(rows: list[SymbolTimeSeries], resolution: str) -> list[dict]:
+    buckets: dict[date, dict] = {}
+    for row in sorted(rows, key=lambda item: item.asof):
+        bucket = _resolution_bucket(row.asof, resolution)
+        buckets[bucket] = {
+            "asof": str(bucket),
+            "market_value": float(row.market_value),
+            "invested_cost_fifo": float(row.invested_cost_fifo),
+            "gain_loss": float(row.gain_loss),
+            "quantity_open": float(row.quantity_open),
+            "pnl_state": classify_pnl(float(row.gain_loss)),
+        }
+    return [buckets[key] for key in sorted(buckets.keys())]
 
 
 def run_refresh(session: Session) -> tuple[list[dict], list[dict]]:
@@ -101,6 +224,7 @@ def run_refresh(session: Session) -> tuple[list[dict], list[dict]]:
         updated.append({"symbol": holding.symbol, "price": price, "asof": str(asof)})
 
     session.commit()
+    rebuild_timeseries_from(session, from_date=asof, to_date=asof)
     return updated, errors
 
 
@@ -180,6 +304,88 @@ def list_holdings(session: Session = Depends(get_session)):
     return session.exec(select(Holding).order_by(Holding.currency, Holding.symbol)).all()
 
 
+@app.post("/trades")
+def create_trade(trade: Trade, session: Session = Depends(get_session)):
+    symbol = (trade.symbol or "").strip().upper()
+    side = (trade.side or "").strip().upper()
+    currency = (trade.currency or "USD").strip().upper()
+
+    if not symbol:
+        raise HTTPException(status_code=400, detail="symbol is required")
+    if side not in {"BUY", "SELL"}:
+        raise HTTPException(status_code=400, detail="side must be BUY or SELL")
+    if currency not in SUPPORTED_CURRENCIES:
+        raise HTTPException(status_code=400, detail="currency must be USD or MXN")
+    if trade.quantity <= 0:
+        raise HTTPException(status_code=400, detail="quantity must be > 0")
+    if trade.price < 0:
+        raise HTTPException(status_code=400, detail="price must be >= 0")
+    if trade.fees < 0:
+        raise HTTPException(status_code=400, detail="fees must be >= 0")
+
+    staged_trade = Trade(
+        symbol=symbol,
+        side=side,
+        trade_date=trade.trade_date,
+        quantity=float(trade.quantity),
+        price=float(trade.price),
+        currency=currency,
+        fees=float(trade.fees or 0.0),
+        notes=trade.notes,
+    )
+
+    existing_trades = session.exec(
+        select(Trade)
+        .where(Trade.symbol == symbol)
+        .order_by(Trade.trade_date, Trade.id)
+    ).all()
+    try:
+        _validate_trade_ledger(existing_trades, staged_trade)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    session.add(staged_trade)
+    session.commit()
+    session.refresh(staged_trade)
+
+    _sync_holding_from_trade_ledger(session, symbol, currency)
+    session.commit()
+
+    rebuild_timeseries_from(session, from_date=staged_trade.trade_date)
+
+    return {
+        "trade": staged_trade.model_dump(mode="json"),
+        "recomputed_from": str(staged_trade.trade_date),
+        "recomputed_to": str(today()),
+    }
+
+
+@app.get("/trades")
+def list_trades(
+    symbol: str | None = Query(default=None),
+    side: str | None = Query(default=None),
+    from_date: date | None = Query(default=None, alias="from"),
+    to_date: date | None = Query(default=None, alias="to"),
+    session: Session = Depends(get_session),
+):
+    query = select(Trade)
+
+    if symbol:
+        query = query.where(Trade.symbol == symbol.strip().upper())
+    if side:
+        normalized_side = side.strip().upper()
+        if normalized_side not in {"BUY", "SELL"}:
+            raise HTTPException(status_code=400, detail="side must be BUY or SELL")
+        query = query.where(Trade.side == normalized_side)
+    if from_date:
+        query = query.where(Trade.trade_date >= from_date)
+    if to_date:
+        query = query.where(Trade.trade_date <= to_date)
+
+    rows = session.exec(query.order_by(Trade.trade_date, Trade.id)).all()
+    return {"trades": [row.model_dump(mode="json") for row in rows]}
+
+
 @app.delete("/holdings/{symbol}")
 def delete_holding(symbol: str, session: Session = Depends(get_session)):
     normalized = symbol.strip().upper()
@@ -223,6 +429,28 @@ def investment_performance(
     session: Session = Depends(get_session),
 ):
     from_date = today() - timedelta(days=days - 1)
+    portfolio_rows = session.exec(
+        select(PortfolioTimeSeries)
+        .where(PortfolioTimeSeries.asof >= from_date)
+        .order_by(PortfolioTimeSeries.asof)
+    ).all()
+    if portfolio_rows:
+        timeline = [
+            {
+                "asof": str(row.asof),
+                "market_value": float(row.market_value),
+                "invested_amount": float(row.invested_cost_fifo),
+                "gain_loss": float(row.gain_loss),
+                "pnl_state": classify_pnl(float(row.gain_loss)),
+            }
+            for row in portfolio_rows
+        ]
+        return {
+            "days": days,
+            "timeline": timeline,
+            "symbols": {},
+        }
+
     snapshots = session.exec(
         select(InvestmentValueSnapshot)
         .where(InvestmentValueSnapshot.asof >= from_date)
@@ -259,6 +487,53 @@ def investment_performance(
         "days": days,
         "timeline": timeline,
         "symbols": symbol_series,
+    }
+
+
+@app.get("/performance/portfolio")
+def performance_portfolio(
+    resolution: str = Query("day"),
+    from_date: date | None = Query(default=None, alias="from"),
+    to_date: date | None = Query(default=None, alias="to"),
+    session: Session = Depends(get_session),
+):
+    from_filter = from_date if isinstance(from_date, date) else None
+    to_filter = to_date if isinstance(to_date, date) else None
+
+    query = select(PortfolioTimeSeries)
+    if from_filter:
+        query = query.where(PortfolioTimeSeries.asof >= from_filter)
+    if to_filter:
+        query = query.where(PortfolioTimeSeries.asof <= to_filter)
+    rows = session.exec(query.order_by(PortfolioTimeSeries.asof)).all()
+    return {
+        "resolution": resolution,
+        "timeline": _aggregate_portfolio_rows(rows, resolution),
+    }
+
+
+@app.get("/performance/symbol/{symbol}")
+def performance_symbol(
+    symbol: str,
+    resolution: str = Query("day"),
+    from_date: date | None = Query(default=None, alias="from"),
+    to_date: date | None = Query(default=None, alias="to"),
+    session: Session = Depends(get_session),
+):
+    from_filter = from_date if isinstance(from_date, date) else None
+    to_filter = to_date if isinstance(to_date, date) else None
+
+    normalized_symbol = symbol.strip().upper()
+    query = select(SymbolTimeSeries).where(SymbolTimeSeries.symbol == normalized_symbol)
+    if from_filter:
+        query = query.where(SymbolTimeSeries.asof >= from_filter)
+    if to_filter:
+        query = query.where(SymbolTimeSeries.asof <= to_filter)
+    rows = session.exec(query.order_by(SymbolTimeSeries.asof)).all()
+    return {
+        "symbol": normalized_symbol,
+        "resolution": resolution,
+        "timeline": _aggregate_symbol_rows(rows, resolution),
     }
 
 

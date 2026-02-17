@@ -5,7 +5,7 @@ from unittest.mock import patch
 from sqlmodel import Session, SQLModel, create_engine
 
 import app.main as main
-from app.models import Holding, InvestmentValueSnapshot, PriceSnapshot
+from app.models import Holding, InvestmentValueSnapshot, PortfolioTimeSeries, PriceSnapshot
 
 
 class InvestmentEndpointsTests(unittest.TestCase):
@@ -83,6 +83,35 @@ class InvestmentEndpointsTests(unittest.TestCase):
         self.assertEqual(first_day["market_value"], 200.0)
         self.assertEqual(first_day["invested_amount"], 200.0)
         self.assertEqual(first_day["gain_loss"], 0.0)
+
+    def test_investment_performance_uses_portfolio_timeseries_when_available(self) -> None:
+        with Session(self.engine) as session:
+            session.add(
+                PortfolioTimeSeries(
+                    asof=date(2026, 2, 15),
+                    market_value=200.0,
+                    invested_cost_fifo=180.0,
+                    gain_loss=20.0,
+                    pnl_state="GAIN",
+                )
+            )
+            session.add(
+                PortfolioTimeSeries(
+                    asof=date(2026, 2, 16),
+                    market_value=190.0,
+                    invested_cost_fifo=180.0,
+                    gain_loss=10.0,
+                    pnl_state="GAIN",
+                )
+            )
+            session.commit()
+
+            with patch.object(main, "today", return_value=date(2026, 2, 16)):
+                payload = main.investment_performance(days=30, session=session)
+
+        self.assertEqual(len(payload["timeline"]), 2)
+        self.assertEqual(payload["timeline"][0]["market_value"], 200.0)
+        self.assertEqual(payload["timeline"][0]["invested_amount"], 180.0)
 
     def test_dividends_calendar_estimates_amount(self) -> None:
         with Session(self.engine) as session:
